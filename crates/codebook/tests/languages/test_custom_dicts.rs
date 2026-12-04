@@ -40,6 +40,28 @@ fn load_project(dir: &Path, config: &str) -> Codebook {
     make_codebook(Arc::new(config))
 }
 
+/// Load the project in `project_dir`, which has no config of its own, with
+/// `config` as the global config, written to `global_dir`.
+fn load_with_global(project_dir: &Path, global_dir: &Path, config: &str) -> Codebook {
+    let global_config_path = global_dir.join("codebook.toml");
+    std::fs::write(&global_config_path, config).unwrap();
+    let config =
+        CodebookConfigFile::load_with_overrides(Some(project_dir), Some(global_config_path), None)
+            .unwrap();
+    make_codebook(Arc::new(config))
+}
+
+/// A global definition of the LTeX+ word list every project keeps.
+const GLOBAL_PROJECT_WORDS: &str = r#"
+dictionaries = ["en_us", "project-words"]
+
+[[custom_dictionaries_definitions]]
+name = "project-words"
+path = ".vscode/ltex.dictionary.en-US.txt"
+relative_to = "project"
+allow_add_words = true
+"#;
+
 fn flagged(processor: &Codebook, text: &str, path: &str) -> Vec<String> {
     let mut words: Vec<String> = processor
         .spell_check(text, Some(LanguageType::Text), Some(path))
@@ -184,4 +206,48 @@ fn test_add_word_to_custom_dict() {
         processor.add_word_to_custom_dictionary("blorp", "undefined"),
         Err(DictModificationError::UnknownDictID(_))
     ));
+}
+
+#[test]
+fn test_global_project_relative_dict_reads_and_adds_to_project_file() {
+    let global_dir = tempfile::TempDir::new().unwrap();
+    let project_dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(project_dir.path().join(".vscode")).unwrap();
+    let words_path = project_dir.path().join(".vscode/ltex.dictionary.en-US.txt");
+    std::fs::write(&words_path, "Zorbix\n").unwrap();
+    let processor = load_with_global(project_dir.path(), global_dir.path(), GLOBAL_PROJECT_WORDS);
+
+    assert_eq!(
+        flagged(&processor, "zorbix qwizzle", "notes.txt"),
+        ["qwizzle"]
+    );
+
+    // Added words go to the project's file, not beside the global config
+    processor
+        .add_word_to_custom_dictionary("qwizzle", "project-words")
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&words_path).unwrap(),
+        "Zorbix\nqwizzle\n"
+    );
+    assert!(flagged(&processor, "zorbix qwizzle", "notes.txt").is_empty());
+    assert!(!global_dir.path().join(".vscode").exists());
+}
+
+#[test]
+fn test_global_project_relative_dict_missing_in_project_is_skipped() {
+    let global_dir = tempfile::TempDir::new().unwrap();
+    let project_dir = tempfile::TempDir::new().unwrap();
+    let processor = load_with_global(project_dir.path(), global_dir.path(), GLOBAL_PROJECT_WORDS);
+
+    // Checking goes on with the other dictionaries
+    assert!(processor.primary_dictionary_available());
+    assert_eq!(flagged(&processor, "hello zorbix", "notes.txt"), ["zorbix"]);
+
+    // Adding a word fails without creating the file
+    assert!(matches!(
+        processor.add_word_to_custom_dictionary("zorbix", "project-words"),
+        Err(DictModificationError::WriteFailed(_))
+    ));
+    assert!(!project_dir.path().join(".vscode").exists());
 }

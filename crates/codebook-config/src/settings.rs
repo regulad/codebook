@@ -25,23 +25,58 @@ pub struct CustomDictionariesEntry {
     #[serde(default)]
     pub allow_add_words: bool,
 
+    /// What a relative `path` is resolved against
+    #[serde(default, skip_serializing_if = "is_default_relative_to")]
+    pub relative_to: RelativeTo,
+
     /// For internal use to track the codebook.toml that originated this entry
     #[serde(skip)]
     pub config_file_path: Option<Arc<Path>>,
+
+    /// For internal use to track the root of the project the effective
+    /// settings apply to, which `relative_to = "project"` resolves against
+    #[serde(skip)]
+    pub project_root: Option<Arc<Path>>,
+}
+
+/// What a custom dictionary's relative `path` is resolved against, set by
+/// its `relative_to` key.
+#[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RelativeTo {
+    /// The directory of the `codebook.toml` that defines the dictionary
+    #[default]
+    Config,
+    /// The root of the project being checked: the language server's
+    /// workspace root, or the CLI's `--root` (the current directory by
+    /// default). This lets one definition in the global config find a file
+    /// in every project.
+    Project,
+}
+
+fn is_default_relative_to(value: &RelativeTo) -> bool {
+    *value == RelativeTo::default()
 }
 
 impl CustomDictionariesEntry {
     /// The word list's absolute path. A relative `path` is resolved against
-    /// the directory of the config file that defined the entry, or against
-    /// the current directory for an entry no file defined. A `~/` prefix
-    /// expands to the home directory, as it does for `globalConfigPath`.
+    /// the directory of the config file that defined the entry or, with
+    /// `relative_to = "project"`, against the project root. Without either
+    /// (an entry no file defined, or settings loaded for no project) it's
+    /// resolved against the current directory. A `~/` prefix expands to the
+    /// home directory, as it does for `globalConfigPath`.
     pub fn resolve_full_path(&self) -> Result<PathBuf, io::Error> {
         let path = expand_tilde(&self.path).unwrap_or_else(|| PathBuf::from(&self.path));
-        let full_path = match &self.config_file_path {
-            Some(config_file_path) => config_file_path
-                .parent()
-                .ok_or(io::Error::from(io::ErrorKind::NotFound))?
-                .join(path),
+        let base_dir = match self.relative_to {
+            RelativeTo::Config => self
+                .config_file_path
+                .as_deref()
+                .map(|config_file_path| config_file_path.parent().ok_or(io::ErrorKind::NotFound))
+                .transpose()?,
+            RelativeTo::Project => self.project_root.as_deref(),
+        };
+        let full_path = match base_dir {
+            Some(base_dir) => base_dir.join(path),
             None => path,
         };
 
@@ -490,6 +525,16 @@ impl ConfigSettings {
         let config_path: Arc<Path> = Arc::from(config_path);
         for definition in &mut self.custom_dictionaries_definitions {
             definition.config_file_path = Some(config_path.clone());
+        }
+    }
+
+    /// Record `project_root` as the root of the project these settings
+    /// apply to, so `relative_to = "project"` paths resolve against it,
+    /// whichever config file defined them.
+    pub fn set_project_root(&mut self, project_root: &Path) {
+        let project_root: Arc<Path> = Arc::from(project_root);
+        for definition in &mut self.custom_dictionaries_definitions {
+            definition.project_root = Some(project_root.clone());
         }
     }
 
@@ -1271,6 +1316,7 @@ mod tests {
                 path: "./project-words.txt".to_string(),
                 allow_add_words: true,
                 config_file_path: None,
+                ..Default::default()
             }]
         );
         assert!(config.custom_dictionary("project").is_some());
@@ -1286,6 +1332,7 @@ mod tests {
                 path: "words.txt".to_string(),
                 allow_add_words: true,
                 config_file_path: Some(Arc::from(Path::new("/somewhere/codebook.toml"))),
+                ..Default::default()
             }],
             words: vec!["codebook".to_string()],
             ..Default::default()
@@ -1352,6 +1399,144 @@ mod tests {
             settings.custom_dictionaries_definitions[0]
                 .resolve_full_path()
                 .unwrap(),
+            dirs::home_dir().unwrap().join("words.txt")
+        );
+    }
+
+    #[test]
+    fn test_custom_dictionary_relative_to_deserialization() {
+        let config: ConfigSettings = toml::from_str(
+            r#"
+            [[custom_dictionaries_definitions]]
+            name = "default"
+            path = "default.txt"
+
+            [[custom_dictionaries_definitions]]
+            name = "config"
+            path = "config.txt"
+            relative_to = "config"
+
+            [[custom_dictionaries_definitions]]
+            name = "project"
+            path = "project.txt"
+            relative_to = "project"
+            "#,
+        )
+        .unwrap();
+        let relative_to = |name: &str| config.custom_dictionary(name).unwrap().relative_to;
+        assert_eq!(relative_to("default"), RelativeTo::Config);
+        assert_eq!(relative_to("config"), RelativeTo::Config);
+        assert_eq!(relative_to("project"), RelativeTo::Project);
+
+        // An unknown value is a config error, like an invalid glob, rather
+        // than a path silently resolved against the wrong directory
+        let error = toml::from_str::<ConfigSettings>(
+            r#"
+            [[custom_dictionaries_definitions]]
+            name = "typo"
+            path = "typo.txt"
+            relative_to = "workspace"
+            "#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown variant `workspace`"));
+    }
+
+    #[test]
+    fn test_custom_dictionary_relative_to_serialization_roundtrip() {
+        let project_root: Arc<Path> = Arc::from(Path::new("/projects/somewhere"));
+        let config = ConfigSettings {
+            custom_dictionaries_definitions: vec![
+                CustomDictionariesEntry {
+                    name: "config_words".to_string(),
+                    path: "words.txt".to_string(),
+                    project_root: Some(project_root.clone()),
+                    ..Default::default()
+                },
+                CustomDictionariesEntry {
+                    name: "project_words".to_string(),
+                    path: ".vscode/ltex.dictionary.en-US.txt".to_string(),
+                    relative_to: RelativeTo::Project,
+                    project_root: Some(project_root),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let serialized = toml::to_string_pretty(&config).unwrap();
+        // The default is left out, and the project root is internal
+        assert_eq!(serialized.matches("relative_to").count(), 1);
+        assert!(serialized.contains(r#"relative_to = "project""#));
+        assert!(!serialized.contains("somewhere"));
+
+        let deserialized: ConfigSettings = toml::from_str(&serialized).unwrap();
+        let without_project_root = |definitions: &[CustomDictionariesEntry]| {
+            definitions
+                .iter()
+                .map(|d| CustomDictionariesEntry {
+                    project_root: None,
+                    ..d.clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            deserialized.custom_dictionaries_definitions,
+            without_project_root(&config.custom_dictionaries_definitions)
+        );
+    }
+
+    #[test]
+    fn test_custom_dictionary_project_relative_resolution() {
+        let config_dir = std::env::temp_dir().join("codebook-global");
+        let project_dir = std::env::temp_dir().join("codebook-project");
+        let mut settings: ConfigSettings = toml::from_str(
+            r#"
+            [[custom_dictionaries_definitions]]
+            name = "config"
+            path = "words.txt"
+
+            [[custom_dictionaries_definitions]]
+            name = "project"
+            path = ".vscode/ltex.dictionary.en-US.txt"
+            relative_to = "project"
+            "#,
+        )
+        .unwrap();
+        settings.set_config_file_paths(&config_dir.join("codebook.toml"));
+        let resolve = |settings: &ConfigSettings, name: &str| {
+            settings
+                .custom_dictionary(name)
+                .unwrap()
+                .resolve_full_path()
+                .unwrap()
+        };
+
+        // Without a project root, a project-relative path falls back to the
+        // current directory, as a path no file defined does
+        assert_eq!(
+            resolve(&settings, "project"),
+            path::absolute(".vscode/ltex.dictionary.en-US.txt").unwrap()
+        );
+
+        settings.set_project_root(&project_dir);
+        assert_eq!(
+            resolve(&settings, "project"),
+            path::absolute(project_dir.join(".vscode/ltex.dictionary.en-US.txt")).unwrap()
+        );
+        // The default still resolves against the defining config file
+        assert_eq!(
+            resolve(&settings, "config"),
+            path::absolute(config_dir.join("words.txt")).unwrap()
+        );
+
+        // Absolute and `~/` paths ignore the project root
+        let absolute = std::env::temp_dir().join("absolute.txt");
+        settings.custom_dictionaries_definitions[1].path = absolute.to_string_lossy().into();
+        assert_eq!(resolve(&settings, "project"), absolute);
+        settings.custom_dictionaries_definitions[1].path = "~/words.txt".to_string();
+        assert_eq!(
+            resolve(&settings, "project"),
             dirs::home_dir().unwrap().join("words.txt")
         );
     }

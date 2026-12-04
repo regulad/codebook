@@ -319,6 +319,7 @@ dictionaries = ["en_us"]
 #   name = "project_words"
 #   path = "./project-words.txt"
 #   allow_add_words = true
+#   relative_to = "config"  # or "project"
 
 # Custom allowlist of words to ignore (case-insensitive).
 # Codebook adds words here when you select "Add to dictionary".
@@ -403,8 +404,22 @@ allow_add_words = true
 ```
 
 - `name`: what `dictionaries` refers to it by. Like other dictionary names, it's case-insensitive. A custom dictionary takes precedence over a built-in one of the same name, and a project's definition over a global one.
-- `path`: the word list. A relative path is resolved against the directory of the `codebook.toml` that defines it, so a definition in the global configuration points into the global configuration's directory. `~/` is your home directory.
+- `path`: the word list. A relative path is resolved against the directory `relative_to` names. `~/` is your home directory.
+- `relative_to` (default `"config"`): what a relative `path` is resolved against.
+  - `"config"`: the directory of the `codebook.toml` that defines the dictionary, so a definition in the global configuration points into the global configuration's directory.
+  - `"project"`: the project root, which is the workspace root in the language server, and `--root` (by default, the current directory) on the command line. It's the root `[[overrides]]` paths are matched against, wherever the project's `codebook.toml` is.
 - `allow_add_words` (default `false`): offers an "Add to '`name`' dictionary" code action, which appends the word to the file. The file must already exist.
+
+With `relative_to = "project"`, one definition in the global configuration can use a word list that every project keeps in the same place, such as the one LTeX+ writes:
+
+```toml
+dictionaries = ["en_us", "project-words"]
+
+[[custom_dictionaries_definitions]]
+name = "project-words"
+path = ".vscode/ltex.dictionary.en-US.txt"
+relative_to = "project"
+```
 
 The file holds one word per line, matched case-insensitively. Blank lines and lines starting with `#` are skipped. The language server picks up changes to the file, and a missing file is skipped until it appears.
 

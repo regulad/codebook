@@ -5,6 +5,7 @@ mod watched_file;
 use crate::helpers::expand_tilde;
 pub use crate::settings::ConfigSettings;
 pub use crate::settings::CustomDictionariesEntry;
+pub use crate::settings::RelativeTo;
 pub use crate::watched_file::WatchedFile;
 use log::debug;
 use log::info;
@@ -77,6 +78,12 @@ struct ConfigInner {
     project_config: WatchedFile<ConfigSettings>,
     /// Global config file watcher
     global_config: WatchedFile<ConfigSettings>,
+    /// Root of the project being checked: the directory the configs were
+    /// loaded for, which `relative_to = "project"` custom dictionaries
+    /// resolve against. This is where the project config is searched from,
+    /// not where it was found, so it's the same root that `[[overrides]]`
+    /// globs match against and that a `configPath` override is relative to.
+    project_root: Option<PathBuf>,
     /// Current snapshot
     snapshot: Arc<ConfigSettings>,
 }
@@ -94,6 +101,7 @@ impl Default for CodebookConfigFile {
         let inner = ConfigInner {
             project_config: WatchedFile::new(None),
             global_config: WatchedFile::new(None),
+            project_root: None,
             snapshot: Arc::new(ConfigSettings::default()),
         };
 
@@ -145,6 +153,7 @@ impl CodebookConfigFile {
 
         let config = Self::default();
         let mut inner = config.inner.write().unwrap();
+        inner.project_root = Some(start_dir.to_path_buf());
 
         // First, try to load global config. Expand tildes here so loading and
         // saving agree on the real path; a `~` taken literally would make the
@@ -460,8 +469,15 @@ impl CodebookConfigFile {
     }
 
     fn rebuild_snapshot(inner: &mut ConfigInner) {
-        let effective =
+        let mut effective =
             Self::calculate_effective_settings(&inner.project_config, &inner.global_config);
+        // Only the effective settings know the project, so a global
+        // definition with `relative_to = "project"` points into whichever
+        // project loaded it. The per-file settings, which are what gets
+        // saved, never carry it.
+        if let Some(project_root) = &inner.project_root {
+            effective.set_project_root(project_root);
+        }
         inner.snapshot = Arc::new(effective);
     }
 
@@ -1713,12 +1729,14 @@ ignore_paths = ["build/**", "target/**"]
                     path: absolute_custom_dict_path.display().to_string(),
                     allow_add_words: true,
                     config_file_path: Some(config_file_path.clone()),
+                    ..Default::default()
                 },
                 CustomDictionariesEntry {
                     name: "relative".to_owned(),
                     path: "./custom_rel.txt".to_string(),
                     allow_add_words: false,
                     config_file_path: Some(config_file_path),
+                    ..Default::default()
                 },
             ]
         );
@@ -1798,6 +1816,151 @@ ignore_paths = ["build/**", "target/**"]
                     .canonicalize()?
                     .join(".vscode/shared.txt")
             )?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_global_project_relative_custom_dict_resolves_into_project() -> Result<(), ConfigError> {
+        let global_temp = TempDir::new().unwrap();
+        // A project with no config of its own
+        let project_temp = TempDir::new().unwrap();
+
+        let global_config_path = global_temp.path().join("codebook.toml");
+        fs::write(
+            &global_config_path,
+            r#"
+            dictionaries = ["en_us", "project-words", "personal"]
+
+            [[custom_dictionaries_definitions]]
+            name = "project-words"
+            path = ".vscode/ltex.dictionary.en-US.txt"
+            relative_to = "project"
+
+            [[custom_dictionaries_definitions]]
+            name = "personal"
+            path = "personal.txt"
+
+            [[overrides]]
+            paths = ["docs/**"]
+            dictionaries = ["en_gb", "project-words"]
+            "#,
+        )?;
+
+        let config = CodebookConfigFile::load_with_overrides(
+            Some(project_temp.path()),
+            Some(global_config_path),
+            None,
+        )?;
+        let resolve = |settings: &ConfigSettings, name: &str| {
+            settings
+                .custom_dictionary(name)
+                .unwrap()
+                .resolve_full_path()
+                .unwrap()
+        };
+        let project_words = std::path::absolute(
+            project_temp
+                .path()
+                .canonicalize()?
+                .join(".vscode/ltex.dictionary.en-US.txt"),
+        )?;
+
+        assert_eq!(resolve(&config.snapshot(), "project-words"), project_words);
+        // The default still points into the global config's directory
+        assert_eq!(
+            resolve(&config.snapshot(), "personal"),
+            std::path::absolute(global_temp.path().join("personal.txt"))?
+        );
+        // An override naming it resolves it the same way
+        let docs = config.settings_for_file(Path::new("docs/guide.md"));
+        assert_eq!(docs.dictionary_ids(), vec!["en_gb", "project-words"]);
+        assert_eq!(resolve(&docs, "project-words"), project_words);
+
+        // A rebuilt snapshot keeps the project root, and the project config
+        // that a save creates carries neither it nor the global definitions
+        config.add_word("frobnicate");
+        assert_eq!(resolve(&config.snapshot(), "project-words"), project_words);
+        config.save()?;
+        let written = fs::read_to_string(project_temp.path().join("codebook.toml"))?;
+        assert!(!written.contains("custom_dictionaries_definitions"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_project_relative_custom_dict_uses_project_root_not_config_dir()
+    -> Result<(), ConfigError> {
+        let temp_dir = TempDir::new().unwrap();
+        let workspace_dir = temp_dir.path().join("workspace");
+        let config_dir = workspace_dir.join("toolConfig");
+        fs::create_dir_all(&config_dir)?;
+        let config_path = config_dir.join("codebook.toml");
+        fs::write(
+            &config_path,
+            r#"
+            # Kept by a save
+            [[custom_dictionaries_definitions]]
+            name = "team"
+            path = "team-words.txt"
+            relative_to = "project"
+
+            [[custom_dictionaries_definitions]]
+            name = "local"
+            path = "local-words.txt"
+            "#,
+        )?;
+
+        // A `configPath` override puts the project config in a subdirectory;
+        // "project" still means the workspace root
+        let config = CodebookConfigFile::load_with_overrides(
+            Some(workspace_dir.as_path()),
+            Some(temp_dir.path().join("no-global-config.toml")),
+            Some(config_path.clone()),
+        )?;
+        let snapshot = config.snapshot();
+        let resolve = |name: &str| {
+            snapshot
+                .custom_dictionary(name)
+                .unwrap()
+                .resolve_full_path()
+                .unwrap()
+        };
+        assert_eq!(
+            resolve("team"),
+            std::path::absolute(workspace_dir.canonicalize()?.join("team-words.txt"))?
+        );
+        assert_eq!(
+            resolve("local"),
+            std::path::absolute(config_dir.join("local-words.txt"))?
+        );
+
+        // A save writes `relative_to` back as it was, and no resolved path
+        config.add_word("frobnicate");
+        config.save()?;
+        let written = fs::read_to_string(&config_path)?;
+        assert!(written.contains("# Kept by a save"));
+        assert_eq!(written.matches("relative_to").count(), 1);
+        assert!(written.contains(r#"relative_to = "project""#));
+        assert!(!written.contains("workspace"));
+
+        // A project config found by searching up from a subdirectory leaves
+        // the project root at the directory the search started from, which
+        // is also what `[[overrides]]` globs are matched relative to
+        let sub_dir = workspace_dir.join("sub");
+        fs::create_dir_all(&sub_dir)?;
+        fs::write(workspace_dir.join("codebook.toml"), fs::read(&config_path)?)?;
+        let config = CodebookConfigFile::load_with_overrides(
+            Some(sub_dir.as_path()),
+            Some(temp_dir.path().join("no-global-config.toml")),
+            None,
+        )?;
+        assert_eq!(
+            config
+                .snapshot()
+                .custom_dictionary("team")
+                .unwrap()
+                .resolve_full_path()?,
+            std::path::absolute(sub_dir.canonicalize()?.join("team-words.txt"))?
         );
         Ok(())
     }
