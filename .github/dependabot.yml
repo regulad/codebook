@@ -1,0 +1,19 @@
+# Dependabot keeps the build's actions current, weekly: each is pinned by its
+# full commit SHA with its release in a comment, which Dependabot reads to pick
+# the next release and rewrites both. This branch is the default, so the
+# configuration is read from here.
+#
+# An update waits until its release is two weeks old (`cooldown`). Security
+# updates don't wait: the cooldown doesn't apply to them.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    labels: [dependencies]
+    groups:
+      github-actions:
+        patterns: ["*"]

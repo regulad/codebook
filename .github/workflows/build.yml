@@ -1,0 +1,171 @@
+# Builds Codebook from regulad's combo branch, COMBO below: upstream main with
+# regulad's unreleased changes merged in (README.md). The source comes from
+# COMBO (or the ref given to a manual run), never from this branch. Each target
+# of Codebook's own releases is built on a native runner, the x86-64 ones at
+# the x86-64-v3 level. A manual run with `release` ticked publishes the build.
+name: Build
+
+on:
+  push:
+    branches: [ci]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Source ref to build (branch, tag or commit); COMBO when empty
+        default: ""
+      release:
+        description: Publish the build as a GitHub release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  # The combo branch, and what the release's version says it carries after
+  # the upstream version: blopker/codebook#154 and the project-relative
+  # follow-up, which has no pull request yet. Change the two together.
+  COMBO: combo/154-project-relative
+  LABEL: pr154.project-relative
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Upstream's own tests, on Linux, as its CI runs them. Also names the
+  # source: its commit, and its commit time, which stamps the version.
+  test:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      stamp: ${{ steps.source.outputs.stamp }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.ref || env.COMBO }}
+      - id: source
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "stamp=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y%m%d%H%M%S)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master, 2026-11-15
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - run: cargo test --locked
+
+  # GitHub's macOS runners have been unreliable since November 2026, often
+  # never picking a job up, so a macOS build may fail or be cancelled without
+  # failing the run: the release goes out without its archive.
+  build:
+    name: Build ${{ matrix.target }}
+    continue-on-error: ${{ startsWith(matrix.os, 'macos-') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025
+            rustflags: -C target-cpu=x86-64-v3
+            archive: zip
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            rustflags: ""
+            archive: zip
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            rustflags: -C target-cpu=x86-64-v3
+            archive: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-15
+            rustflags: ""
+            archive: tar.gz
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            rustflags: -C target-cpu=x86-64-v3
+            archive: tar.gz
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            rustflags: ""
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.ref || env.COMBO }}
+      # The toolchain, the target and Swatinem/rust-cache's cache come with
+      # it; it uses cross only where the runner can't build the target itself.
+      - uses: houseabsolute/actions-rust-cross@21b0f18dc621b25bfae556ff2791fca4173121e8  # v1.0.8
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          args: --locked --release --bin codebook-lsp
+      # Named and laid out as upstream's release archives are: the binary
+      # alone, at the top.
+      - name: Package as a zip
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: Compress-Archive -Path "target/${{ matrix.target }}/release/codebook-lsp.exe" -DestinationPath "codebook-lsp-${{ matrix.target }}.zip"
+      - name: Package as a tarball
+        if: matrix.archive == 'tar.gz'
+        run: tar -C "target/${{ matrix.target }}/release" -czf "codebook-lsp-${{ matrix.target }}.tar.gz" codebook-lsp
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: codebook-lsp-${{ matrix.target }}
+          path: codebook-lsp-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  # Only on a manual run with `release` ticked, once the tests have passed.
+  # It runs whatever the builds' outcome (always()), and publishes the
+  # archives that exist; the Windows and Linux ones are REQUIRED, and a
+  # macOS one is left out when its build didn't finish. The version is the
+  # upstream version the build reports, then LABEL, then the source commit's
+  # time, so a rebuild of the same commit fails rather than replace a
+  # published release. The tag goes on this pipeline's commit, never on the
+  # source. The .sha256 sidecars are what the packages' autoupdate reads.
+  release:
+    needs: [test, build]
+    if: ${{ always() && inputs.release && needs.test.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: ${{ needs.test.outputs.sha }}
+      STAMP: ${{ needs.test.outputs.stamp }}
+      REQUIRED: >-
+        codebook-lsp-x86_64-pc-windows-msvc.zip
+        codebook-lsp-aarch64-pc-windows-msvc.zip
+        codebook-lsp-x86_64-unknown-linux-musl.tar.gz
+        codebook-lsp-aarch64-unknown-linux-musl.tar.gz
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: codebook-lsp-*
+          merge-multiple: true
+          path: dist
+      - name: Release
+        working-directory: dist
+        run: |
+          set -eu
+          for f in $REQUIRED; do
+            [ -f "$f" ] || { echo "::error::$f is missing: its build failed"; exit 1; }
+          done
+          tar -xzf codebook-lsp-x86_64-unknown-linux-musl.tar.gz codebook-lsp
+          upstream=$(./codebook-lsp --version | awk '{print $2}')
+          rm codebook-lsp
+          version="$upstream-$LABEL.$STAMP"
+          for f in codebook-lsp-*; do
+            printf '%s  %s' "$(sha256sum "$f" | cut -d' ' -f1)" "$f" > "$f.sha256"
+          done
+          ls -l
+          notes=$(cat <<EOF
+          Codebook $upstream with regulad's changes that upstream hasn't released, built from [\`$COMBO\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/tree/$COMBO) at [\`${SOURCE:0:7}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/$SOURCE): word lists from local files as dictionaries (blopker/codebook#154), and \`relative_to = "project"\` for them. The archives are laid out as upstream's own; the x86-64 builds need an x86-64-v3 CPU.
+
+          Built by [run ${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) at [\`${GITHUB_SHA:0:7}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}).
+          EOF
+          )
+          gh release create "v$version" codebook-lsp-* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Codebook $version" \
+            --notes "$notes"
