@@ -51,9 +51,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - run: cargo test --locked
 
-  # GitHub's macOS runners have been unreliable since November 2026, often
-  # never picking a job up, so a macOS build may fail or be cancelled without
-  # failing the run: the release goes out without its archive.
+  # GitHub's macOS runners have been unreliable since November 2026: a macOS
+  # build that fails doesn't fail the run, and one GitHub never gives a
+  # runner is canceled, which does. Either way, the release still goes out
+  # (always()), without that archive.
   build:
     name: Build ${{ matrix.target }}
     continue-on-error: ${{ startsWith(matrix.os, 'macos-') }}
