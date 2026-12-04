@@ -332,11 +332,19 @@ fn read_text_dictionary(path: &Path) -> io::Result<Arc<dyn Dictionary>> {
 
 /// A watched custom word list, loaded if its file can be read. One that
 /// can't is logged and left unloaded, with no stamp, so a reload loads it
-/// once the file appears.
+/// once the file appears. A missing file is only `info`: a list defined
+/// with `relative_to = "project"` is one each project may or may not keep.
 fn load_custom_dictionary(path: &Path) -> WatchedFile<Arc<dyn Dictionary>> {
     let watched = WatchedFile::new(Some(path.to_path_buf()));
     match watched.clone().load(read_text_dictionary) {
         Ok(loaded) => loaded,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            info!(
+                "Custom dictionary {} doesn't exist, so it's skipped until it does",
+                path.display()
+            );
+            watched
+        }
         Err(e) => {
             error!("Failed to load custom dictionary {}: {e}", path.display());
             watched
