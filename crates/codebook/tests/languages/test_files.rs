@@ -1,9 +1,6 @@
 use codebook::{parser::TextRange, queries::LanguageType};
 
-/// Path relative to the crate directory, which is the cwd when cargo runs tests.
-fn example_file_path(file: &str) -> String {
-    format!("tests/examples/{file}")
-}
+use super::utils::example_file_path;
 
 #[test]
 fn test_ignore_file() {

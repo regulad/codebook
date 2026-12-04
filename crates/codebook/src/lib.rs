@@ -1,20 +1,22 @@
 pub mod checker;
 pub mod dictionaries;
+pub mod errors;
 mod logging;
 pub mod parser;
 pub mod queries;
 pub mod regexes;
 mod splitter;
 
+use crate::errors::DictModificationError;
 use crate::regexes::get_default_skip_patterns;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use codebook_config::CodebookConfig;
+use codebook_config::{CodebookConfig, ConfigSettings, CustomDictionariesEntry};
 use dictionaries::{dictionary, manager::DictionaryManager};
 use dictionary::Dictionary;
-use log::debug;
+use log::{debug, error};
 use parser::WordLocation;
 
 pub use codebook_downloader::{FetchError, network_disabled};
@@ -73,19 +75,89 @@ impl Codebook {
     /// false every check noops, so one-shot callers like the CLI should
     /// treat it as a failure rather than report a clean run.
     pub fn primary_dictionary_available(&self) -> bool {
-        self.any_primary_available(&self.config.snapshot().all_dictionary_ids())
+        let settings = self.config.snapshot();
+        self.any_primary_available(&settings.all_dictionary_ids(), &settings)
     }
 
     /// The cold-cache noop rule, in one place: some primary-capable
     /// configured dictionary must be loadable. A configuration with no
     /// primary-capable id at all is taken at face value — any loadable
     /// configured dictionary counts.
-    fn any_primary_available(&self, ids: &[String]) -> bool {
-        let has_primary_capable = ids.iter().any(|id| self.manager.is_primary_capable(id));
+    fn any_primary_available(&self, ids: &[String], settings: &ConfigSettings) -> bool {
+        let has_primary_capable = ids.iter().any(|id| self.is_primary_capable(id, settings));
         ids.iter().any(|id| {
-            (!has_primary_capable || self.manager.is_primary_capable(id))
-                && self.manager.get_dictionary(id).is_some()
+            (!has_primary_capable || self.is_primary_capable(id, settings))
+                && self.get_dictionary(id, settings).is_some()
         })
+    }
+
+    /// Custom dictionaries are word lists, so never primary-capable, even
+    /// one that shadows a built-in Hunspell id.
+    fn is_primary_capable(&self, id: &str, settings: &ConfigSettings) -> bool {
+        settings.custom_dictionary(id).is_none() && self.manager.is_primary_capable(id)
+    }
+
+    /// The dictionary `id` names under `settings`: a custom word list when
+    /// one is defined under that name, otherwise a built-in dictionary.
+    fn get_dictionary(&self, id: &str, settings: &ConfigSettings) -> Option<Arc<dyn Dictionary>> {
+        match settings.custom_dictionary(id) {
+            Some(definition) => self.get_custom_dictionary(definition),
+            None => self.manager.get_dictionary(id),
+        }
+    }
+
+    fn get_custom_dictionary(
+        &self,
+        definition: &CustomDictionariesEntry,
+    ) -> Option<Arc<dyn Dictionary>> {
+        match definition.resolve_full_path() {
+            Ok(path) => self.manager.get_custom_dictionary(&path),
+            Err(e) => {
+                error!(
+                    "Failed to resolve the path of custom dictionary '{}': {e}",
+                    definition.name
+                );
+                None
+            }
+        }
+    }
+
+    /// Re-read the custom dictionaries whose files changed on disk. Returns
+    /// true when any did, so callers can re-check open documents. Cheap
+    /// when nothing changed (one metadata read per loaded file), but meant
+    /// to be polled, not called per check.
+    pub fn reload_custom_dictionaries(&self) -> bool {
+        self.manager.reload_custom_dictionaries()
+    }
+
+    /// Append `word` to the file of the custom dictionary named `dict_id`,
+    /// which must allow adding words (`allow_add_words = true`).
+    pub fn add_word_to_custom_dictionary(
+        &self,
+        word: &str,
+        dict_id: &str,
+    ) -> Result<(), DictModificationError> {
+        let settings = self.config.snapshot();
+        let definition = settings
+            .custom_dictionary(dict_id)
+            .ok_or_else(|| DictModificationError::UnknownDictID(dict_id.to_string()))?;
+        if !definition.allow_add_words {
+            return Err(DictModificationError::AddingWordsNotAllowed(
+                dict_id.to_string(),
+            ));
+        }
+
+        let path = definition.resolve_full_path()?;
+        if self
+            .manager
+            .get_custom_dictionary(&path)
+            .is_some_and(|dict| dict.check(word))
+        {
+            return Err(DictModificationError::WordAlreadyExists(word.to_string()));
+        }
+
+        self.manager.add_word_to_custom_dictionary(&path, word)?;
+        Ok(())
     }
 
     /// Every dictionary id worth prefetching: any id the config can resolve
@@ -160,8 +232,7 @@ impl Codebook {
         );
 
         // Load dictionaries for all languages encountered
-        let Some(dictionaries) =
-            self.get_dictionaries_for_languages(&languages_found, settings.dictionary_ids())
+        let Some(dictionaries) = self.get_dictionaries_for_languages(&languages_found, &settings)
         else {
             return Vec::new();
         };
@@ -184,8 +255,8 @@ impl Codebook {
         }
     }
 
-    /// Gather the configured dictionaries (`dictionary_ids`) plus those for
-    /// all languages encountered in a file.
+    /// Gather the dictionaries `settings` configures plus those for all
+    /// languages encountered in a file.
     ///
     /// Returns None when the noop rule fails (see `any_primary_available`) —
     /// e.g. a cold cache before the background download lands. Checking with
@@ -195,9 +266,10 @@ impl Codebook {
     fn get_dictionaries_for_languages(
         &self,
         languages: &HashSet<queries::LanguageType>,
-        mut dictionary_ids: Vec<String>,
+        settings: &ConfigSettings,
     ) -> Option<Vec<Arc<dyn Dictionary>>> {
-        if !self.any_primary_available(&dictionary_ids) {
+        let mut dictionary_ids = settings.dictionary_ids();
+        if !self.any_primary_available(&dictionary_ids, settings) {
             debug!("No configured primary dictionary available yet; skipping check");
             return None;
         }
@@ -214,7 +286,7 @@ impl Codebook {
         let mut dictionaries = Vec::with_capacity(dictionary_ids.len());
         debug!("Checking text with dictionaries: {dictionary_ids:?}");
         for dictionary_id in dictionary_ids {
-            if let Some(d) = self.manager.get_dictionary(&dictionary_id) {
+            if let Some(d) = self.get_dictionary(&dictionary_id, settings) {
                 dictionaries.push(d);
             }
         }
@@ -234,10 +306,8 @@ impl Codebook {
     /// the word makes it correct.
     pub fn get_suggestions(&self, word: &str) -> Option<Vec<String>> {
         let max_results = 5;
-        let dictionaries = self.get_dictionaries_for_languages(
-            &HashSet::new(),
-            self.config.snapshot().dictionary_ids(),
-        )?;
+        let dictionaries =
+            self.get_dictionaries_for_languages(&HashSet::new(), &self.config.snapshot())?;
         if dictionaries.is_empty() || dictionaries.iter().any(|dict| dict.check(word)) {
             return None;
         }

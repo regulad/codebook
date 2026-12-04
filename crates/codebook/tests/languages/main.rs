@@ -5,6 +5,7 @@ mod test_config;
 mod test_cpp;
 mod test_csharp;
 mod test_css;
+mod test_custom_dicts;
 mod test_dart;
 mod test_elixir;
 mod test_erlang;

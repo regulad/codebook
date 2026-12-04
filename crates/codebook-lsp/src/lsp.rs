@@ -4,6 +4,7 @@ use std::str::FromStr as _;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use codebook::errors::DictModificationError;
 use codebook::parser::get_word_from_string;
 use codebook::queries::LanguageType;
 use string_offsets::AllConfig;
@@ -98,6 +99,8 @@ pub struct BackendState {
 enum CodebookCommand {
     AddWord,
     AddWordGlobal,
+    /// Add words to a custom dictionary: the dictionary's name, then the words
+    AddWordDict,
     IgnoreFile,
     Unknown,
 }
@@ -107,6 +110,7 @@ impl From<&str> for CodebookCommand {
         match command {
             "codebook.addWord" => CodebookCommand::AddWord,
             "codebook.addWordGlobal" => CodebookCommand::AddWordGlobal,
+            "codebook.addWordDict" => CodebookCommand::AddWordDict,
             "codebook.ignoreFile" => CodebookCommand::IgnoreFile,
             _ => CodebookCommand::Unknown,
         }
@@ -118,6 +122,7 @@ impl From<CodebookCommand> for String {
         match command {
             CodebookCommand::AddWord => "codebook.addWord".to_string(),
             CodebookCommand::AddWordGlobal => "codebook.addWordGlobal".to_string(),
+            CodebookCommand::AddWordDict => "codebook.addWordDict".to_string(),
             CodebookCommand::IgnoreFile => "codebook.ignoreFile".to_string(),
             CodebookCommand::Unknown => "codebook.unknown".to_string(),
         }
@@ -157,6 +162,7 @@ impl LanguageServer for Backend {
                     commands: vec![
                         CodebookCommand::AddWord.into(),
                         CodebookCommand::AddWordGlobal.into(),
+                        CodebookCommand::AddWordDict.into(),
                         CodebookCommand::IgnoreFile.into(),
                     ],
                     work_done_progress_options: Default::default(),
@@ -252,6 +258,24 @@ impl LanguageServer for Backend {
             None => return Ok(None),
         };
 
+        // Custom dictionaries that take words and are active for this file,
+        // overrides included
+        let writable_dictionaries: Vec<String> = {
+            let relative_path = self
+                .get_relative_path(params.text_document.uri.as_str())
+                .unwrap_or_default();
+            let settings = self
+                .config_handle()
+                .settings_for_file(Path::new(&relative_path));
+            let active = settings.dictionary_ids();
+            settings
+                .custom_dictionaries_definitions
+                .iter()
+                .filter(|d| d.allow_add_words && active.contains(&d.name))
+                .map(|d| d.name.clone())
+                .collect()
+        };
+
         let mut has_codebook_diagnostic = false;
         for diag in params.context.diagnostics {
             // Only process our own diagnostics
@@ -327,6 +351,23 @@ impl LanguageServer for Backend {
                 disabled: None,
                 data: None,
             }));
+            for dict_name in &writable_dictionaries {
+                let title = format!("Add '{word}' to '{dict_name}' dictionary");
+                actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                    title: title.clone(),
+                    kind: Some(CodeActionKind::QUICKFIX),
+                    diagnostics: None,
+                    edit: None,
+                    command: Some(Command {
+                        title,
+                        command: CodebookCommand::AddWordDict.into(),
+                        arguments: Some(vec![dict_name.clone().into(), word.to_string().into()]),
+                    }),
+                    is_preferred: None,
+                    disabled: None,
+                    data: None,
+                }));
+            }
         }
         if has_codebook_diagnostic {
             actions.push(CodeActionOrCommand::CodeAction(CodeAction {
@@ -382,6 +423,18 @@ impl LanguageServer for Backend {
                     if let Err(e) = config.save_global() {
                         error!("Failed to save global config: {e}");
                     }
+                    self.recheck_all().await;
+                }
+                Ok(None)
+            }
+            CodebookCommand::AddWordDict => {
+                let mut arguments = params.arguments.iter().filter_map(|arg| arg.as_str());
+                let Some(dict_id) = arguments.next() else {
+                    error!("AddWordDict command missing or invalid dictionary name argument");
+                    return Ok(None);
+                };
+                let updated = self.add_words_to_dictionary(dict_id, arguments);
+                if updated {
                     self.recheck_all().await;
                 }
                 Ok(None)
@@ -524,6 +577,25 @@ impl BackendState {
         should_save
     }
 
+    /// Add words to the file of the custom dictionary `dict_id`, returning
+    /// true when any was added.
+    fn add_words_to_dictionary<'a>(
+        &self,
+        dict_id: &str,
+        words: impl Iterator<Item = &'a str>,
+    ) -> bool {
+        let codebook = self.codebook_handle();
+        let mut updated = false;
+        for word in words {
+            match codebook.add_word_to_custom_dictionary(word, dict_id) {
+                Ok(()) => updated = true,
+                Err(e @ DictModificationError::WordAlreadyExists(_)) => info!("{e}"),
+                Err(e) => error!("Failed to add '{word}' to dictionary '{dict_id}': {e}"),
+            }
+        }
+        updated
+    }
+
     fn get_relative_path(&self, uri: &str) -> Option<String> {
         let parsed_uri = match Url::parse(uri) {
             Ok(u) => u,
@@ -587,8 +659,9 @@ impl BackendState {
         }
     }
 
-    /// Poll the config files for external changes, at most once per
-    /// CONFIG_POLL_INTERVAL. Returns true when the config actually changed.
+    /// Poll the config files and the custom dictionaries' word lists for
+    /// external changes, at most once per CONFIG_POLL_INTERVAL. Returns true
+    /// when either actually changed.
     fn reload_config_debounced(&self) -> bool {
         {
             let mut last_poll = self.last_config_poll.lock().unwrap();
@@ -598,7 +671,9 @@ impl BackendState {
             *last_poll = Some(Instant::now());
         }
 
-        self.config_handle().reload()
+        let config_changed = self.config_handle().reload();
+        let dictionaries_changed = self.codebook_handle().reload_custom_dictionaries();
+        config_changed || dictionaries_changed
     }
 
     async fn spell_check(&self, uri: &Url) {

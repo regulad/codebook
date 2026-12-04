@@ -4,7 +4,8 @@ mod toml_document;
 mod watched_file;
 use crate::helpers::expand_tilde;
 pub use crate::settings::ConfigSettings;
-use crate::watched_file::WatchedFile;
+pub use crate::settings::CustomDictionariesEntry;
+pub use crate::watched_file::WatchedFile;
 use log::debug;
 use log::info;
 use std::env;
@@ -275,10 +276,13 @@ impl CodebookConfigFile {
             source,
         })?;
 
-        toml::from_str(&content).map_err(|source| ConfigError::Parse {
-            path: path.to_path_buf(),
-            source,
-        })
+        let mut settings: ConfigSettings =
+            toml::from_str(&content).map_err(|source| ConfigError::Parse {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        settings.set_config_file_paths(path);
+        Ok(settings)
     }
 
     /// Calculate the effective settings based on global and project settings
@@ -1669,6 +1673,132 @@ ignore_paths = ["build/**", "target/**"]
         assert!(!config.reload());
         assert!(config.snapshot().is_allowed_word("frobnicate"));
         assert!(config.snapshot().is_allowed_word("zebra"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalization_of_custom_dict_paths() -> Result<(), ConfigError> {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("codebook.toml");
+        let absolute_custom_dict_path = temp_dir.path().join("custom_abs.txt");
+
+        // TOML literal strings, so Windows paths need no escaping
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+                [[custom_dictionaries_definitions]]
+                name = "absolute"
+                path = '{}'
+                allow_add_words = true
+
+                [[custom_dictionaries_definitions]]
+                name = "relative"
+                path = "./custom_rel.txt"
+                allow_add_words = false
+                "#,
+                absolute_custom_dict_path.display(),
+            ),
+        )?;
+
+        let config = load_from_file(ConfigType::Project, &config_path)?;
+        let config_file_path: Arc<Path> = Arc::from(config_path.as_path());
+        let custom_dicts = config.snapshot().custom_dictionaries_definitions.clone();
+        // Paths are kept as written, so a save writes them back unchanged
+        assert_eq!(
+            custom_dicts,
+            vec![
+                CustomDictionariesEntry {
+                    name: "absolute".to_owned(),
+                    path: absolute_custom_dict_path.display().to_string(),
+                    allow_add_words: true,
+                    config_file_path: Some(config_file_path.clone()),
+                },
+                CustomDictionariesEntry {
+                    name: "relative".to_owned(),
+                    path: "./custom_rel.txt".to_string(),
+                    allow_add_words: false,
+                    config_file_path: Some(config_file_path),
+                },
+            ]
+        );
+        assert_eq!(
+            custom_dicts[0].resolve_full_path()?,
+            absolute_custom_dict_path
+        );
+        assert_eq!(
+            custom_dicts[1].resolve_full_path()?,
+            std::path::absolute(temp_dir.path().join("custom_rel.txt"))?
+        );
+
+        // A save that changes something else leaves the definitions alone
+        config.add_word("frobnicate");
+        config.save()?;
+        let written = fs::read_to_string(&config_path)?;
+        assert!(written.contains(r#"path = "./custom_rel.txt""#));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_custom_dict_paths_resolve_per_defining_file() -> Result<(), ConfigError> {
+        let global_temp = TempDir::new().unwrap();
+        let project_temp = TempDir::new().unwrap();
+
+        let global_config_path = global_temp.path().join("codebook.toml");
+        fs::write(
+            &global_config_path,
+            r#"
+            [[custom_dictionaries_definitions]]
+            name = "personal"
+            path = "personal.txt"
+
+            [[custom_dictionaries_definitions]]
+            name = "shared"
+            path = "global-shared.txt"
+            "#,
+        )?;
+        fs::write(
+            project_temp.path().join("codebook.toml"),
+            r#"
+            dictionaries = ["en_us", "personal", "shared"]
+
+            [[custom_dictionaries_definitions]]
+            name = "shared"
+            path = ".vscode/shared.txt"
+            "#,
+        )?;
+
+        let config = CodebookConfigFile::load_with_overrides(
+            Some(project_temp.path()),
+            Some(global_config_path),
+            None,
+        )?;
+        let snapshot = config.snapshot();
+        let resolve = |name: &str| {
+            snapshot
+                .custom_dictionary(name)
+                .unwrap()
+                .resolve_full_path()
+                .unwrap()
+        };
+
+        // A global definition resolves against the global config's directory
+        assert_eq!(
+            resolve("personal"),
+            std::path::absolute(global_temp.path().join("personal.txt"))?
+        );
+        // The project's definition of a shared name wins, and resolves
+        // against the project config's directory
+        assert_eq!(
+            resolve("shared"),
+            std::path::absolute(
+                project_temp
+                    .path()
+                    .canonicalize()?
+                    .join(".vscode/shared.txt")
+            )?
+        );
         Ok(())
     }
 }

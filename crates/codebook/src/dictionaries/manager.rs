@@ -1,6 +1,8 @@
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    fs::File,
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
@@ -12,6 +14,7 @@ use super::{
     repo::{DictionaryRepo, HunspellRepo, TextRepo, get_repo},
     transliteration::TransliteratingDictionary,
 };
+use codebook_config::WatchedFile;
 use codebook_downloader::{Downloader, FetchError};
 use dictionary::{Dictionary, HunspellDictionary};
 use log::{debug, error, info};
@@ -36,6 +39,11 @@ pub struct DictionaryManager {
     /// every missing dictionary; self-invalidates when the epoch moves.
     missing_since: RwLock<HashMap<String, u64>>,
     not_available_logged: Mutex<HashSet<String>>,
+    /// Word lists from `[[custom_dictionaries_definitions]]`, keyed by their
+    /// resolved path, so a definition whose path changes gets a fresh entry.
+    /// An entry with no content is a file that couldn't be loaded; it stays
+    /// unloaded until [`Self::reload_custom_dictionaries`] finds it.
+    custom_dictionaries: RwLock<HashMap<PathBuf, WatchedFile<Arc<dyn Dictionary>>>>,
     downloader: Downloader,
     local_dir: Option<PathBuf>,
 }
@@ -69,6 +77,7 @@ impl DictionaryManager {
             invalidation_epoch: AtomicU64::new(0),
             missing_since: RwLock::new(HashMap::new()),
             not_available_logged: Mutex::new(HashSet::new()),
+            custom_dictionaries: RwLock::new(HashMap::new()),
             downloader,
             local_dir,
         }
@@ -217,10 +226,58 @@ impl DictionaryManager {
         }
     }
 
+    /// Resolve a custom word list from memory, reading `path` the first time
+    /// it's asked for. Loaded files aren't re-read here, on the spell-check
+    /// path: [`Self::reload_custom_dictionaries`] picks up changes on disk.
+    /// A missing or unreadable file returns `None` until a reload finds it.
+    pub fn get_custom_dictionary(&self, path: &Path) -> Option<Arc<dyn Dictionary>> {
+        if let Some(watched) = self.custom_dictionaries.read().unwrap().get(path) {
+            return watched.content().cloned();
+        }
+        let watched = load_custom_dictionary(path);
+        let dictionary = watched.content().cloned();
+        self.custom_dictionaries
+            .write()
+            .unwrap()
+            .insert(path.to_path_buf(), watched);
+        dictionary
+    }
+
+    /// Re-read every custom word list whose file changed on disk since it
+    /// was loaded, and load those that have appeared since. Returns true
+    /// when any of them changed.
+    pub fn reload_custom_dictionaries(&self) -> bool {
+        let mut changed = false;
+        for watched in self.custom_dictionaries.write().unwrap().values_mut() {
+            let (reloaded, did_change) = watched.clone().reload_if_changed(read_text_dictionary);
+            *watched = reloaded;
+            changed |= did_change;
+        }
+        changed
+    }
+
+    /// Append `word` to the custom word list at `path`, then reload it so the
+    /// word is known at once and the write isn't later seen as an outside
+    /// change. The file must already exist.
+    pub fn add_word_to_custom_dictionary(&self, path: &Path, word: &str) -> io::Result<()> {
+        append_word(path, word)?;
+        self.custom_dictionaries
+            .write()
+            .unwrap()
+            .insert(path.to_path_buf(), load_custom_dictionary(path));
+        Ok(())
+    }
+
     /// Load a dictionary from the local override directory, if configured.
     fn get_local_dictionary(&self, id: &str) -> Option<Arc<dyn Dictionary>> {
         match self.local_override(id)? {
-            LocalOverride::Text(txt) => Some(Arc::new(TextDictionary::new_from_path(&txt))),
+            LocalOverride::Text(txt) => match TextDictionary::try_from(txt.as_path()) {
+                Ok(dict) => Some(Arc::new(dict)),
+                Err(e) => {
+                    error!("Failed to load local dictionary '{id}': {e}");
+                    None
+                }
+            },
             LocalOverride::Hunspell { aff, dic } => {
                 match HunspellDictionary::new(aff.to_str()?, dic.to_str()?) {
                     Ok(dict) => Some(Arc::new(dict)),
@@ -259,8 +316,54 @@ impl DictionaryManager {
             return Some(Arc::new(TextDictionary::new(text)));
         }
         let path = self.downloader.local_path(repo.url.as_ref()?)?;
-        Some(Arc::new(TextDictionary::new_from_path(&path)))
+        match TextDictionary::try_from(path.as_path()) {
+            Ok(dict) => Some(Arc::new(dict)),
+            Err(e) => {
+                error!("Failed to read dictionary file {}: {e}", path.display());
+                None
+            }
+        }
     }
+}
+
+fn read_text_dictionary(path: &Path) -> io::Result<Arc<dyn Dictionary>> {
+    Ok(Arc::new(TextDictionary::try_from(path)?))
+}
+
+/// A watched custom word list, loaded if its file can be read. One that
+/// can't is logged and left unloaded, with no stamp, so a reload loads it
+/// once the file appears.
+fn load_custom_dictionary(path: &Path) -> WatchedFile<Arc<dyn Dictionary>> {
+    let watched = WatchedFile::new(Some(path.to_path_buf()));
+    match watched.clone().load(read_text_dictionary) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            error!("Failed to load custom dictionary {}: {e}", path.display());
+            watched
+        }
+    }
+}
+
+/// Append `word` to a word list file on a line of its own. A file whose
+/// last line has no line ending gets one first, matching the file's CRLF
+/// or LF style.
+fn append_word(path: &Path, word: &str) -> io::Result<()> {
+    let mut file = File::options().read(true).append(true).open(path)?;
+    let mut tail = [0u8; 2];
+    let tail = &mut tail[..file.metadata()?.len().min(2) as usize];
+    if !tail.is_empty() {
+        file.seek(SeekFrom::End(-(tail.len() as i64)))?;
+        file.read_exact(tail)?;
+    }
+    let eol = if tail == b"\r\n" { "\r\n" } else { "\n" };
+    let mut text = String::new();
+    if !tail.is_empty() && !tail.ends_with(b"\n") {
+        text.push_str(eol);
+    }
+    text.push_str(word);
+    text.push_str(eol);
+    // Append mode writes at the end, wherever the reads left the cursor
+    file.write_all(text.as_bytes())
 }
 
 #[cfg(test)]
@@ -411,6 +514,82 @@ mod tests {
         assert!(!manager.ensure_dictionary("codebook").unwrap());
         assert!(!manager.ensure_dictionary("no_such_dictionary").unwrap());
         assert!(transport.requests().is_empty());
+    }
+
+    #[test]
+    fn test_custom_dictionary_loads_once_and_reloads_on_change() {
+        let transport = FakeTransport::new(vec![]);
+        let dir = tempdir().unwrap();
+        let manager = manager_with(transport, dir.path());
+        let path = dir.path().join("words.txt");
+        std::fs::write(&path, "hello\n").unwrap();
+
+        let dict = manager.get_custom_dictionary(&path).unwrap();
+        assert!(dict.check("hello"));
+        assert!(!manager.reload_custom_dictionaries());
+
+        // An outside edit shows only after a reload (the size changes, so
+        // this doesn't depend on the timestamp's resolution)
+        std::fs::write(&path, "hello\nworld\n").unwrap();
+        assert!(!manager.get_custom_dictionary(&path).unwrap().check("world"));
+        assert!(manager.reload_custom_dictionaries());
+        assert!(manager.get_custom_dictionary(&path).unwrap().check("world"));
+    }
+
+    #[test]
+    fn test_missing_custom_dictionary_loads_once_it_appears() {
+        let transport = FakeTransport::new(vec![]);
+        let dir = tempdir().unwrap();
+        let manager = manager_with(transport, dir.path());
+        let path = dir.path().join("later.txt");
+
+        assert!(manager.get_custom_dictionary(&path).is_none());
+        assert!(!manager.reload_custom_dictionaries());
+
+        std::fs::write(&path, "hello\n").unwrap();
+        assert!(manager.reload_custom_dictionaries());
+        assert!(manager.get_custom_dictionary(&path).unwrap().check("hello"));
+    }
+
+    #[test]
+    fn test_add_word_to_custom_dictionary() {
+        let transport = FakeTransport::new(vec![]);
+        let dir = tempdir().unwrap();
+        let manager = manager_with(transport, dir.path());
+
+        let cases = [
+            ("", "frobnicate\n"),
+            ("alpha\n", "alpha\nfrobnicate\n"),
+            ("alpha", "alpha\nfrobnicate\n"),
+            ("alpha\r\n", "alpha\r\nfrobnicate\r\n"),
+        ];
+        for (i, (before, after)) in cases.into_iter().enumerate() {
+            let path = dir.path().join(format!("words{i}.txt"));
+            std::fs::write(&path, before).unwrap();
+            assert!(manager.get_custom_dictionary(&path).is_some());
+
+            manager
+                .add_word_to_custom_dictionary(&path, "frobnicate")
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+            // Known at once, and our own write isn't an outside change
+            assert!(
+                manager
+                    .get_custom_dictionary(&path)
+                    .unwrap()
+                    .check("frobnicate")
+            );
+            assert!(!manager.reload_custom_dictionaries());
+        }
+
+        // The file isn't created
+        let missing = dir.path().join("missing.txt");
+        assert!(
+            manager
+                .add_word_to_custom_dictionary(&missing, "frobnicate")
+                .is_err()
+        );
+        assert!(!missing.exists());
     }
 
     #[test]

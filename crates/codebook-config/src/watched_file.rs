@@ -119,9 +119,9 @@ impl<T: Clone> WatchedFile<T> {
                 // File exists but is unreadable or invalid (e.g. mid-edit TOML).
                 // Keep the last good content; the stale stamp means we retry on
                 // the next reload. Warn only when the failing file changed, so
-                // a config left broken on disk logs once, not on every poll.
+                // a file left broken on disk logs once, not on every poll.
                 if self.last_failed_meta != meta {
-                    log::warn!("Keeping previous config for {}: {e}", path.display());
+                    log::warn!("Keeping the last good version of {}: {e}", path.display());
                 }
                 (
                     Self {

@@ -312,6 +312,14 @@ The block below shows all options at their default values. Comments show example
 #  - Slovenian: "sl"
 dictionaries = ["en_us"]
 
+# Word lists in local files, used by name in `dictionaries`.
+# See Custom Dictionaries below.
+# Example:
+#   [[custom_dictionaries_definitions]]
+#   name = "project_words"
+#   path = "./project-words.txt"
+#   allow_add_words = true
+
 # Custom allowlist of words to ignore (case-insensitive).
 # Codebook adds words here when you select "Add to dictionary".
 # Example: ["codebook", "rustc"]
@@ -380,6 +388,27 @@ use_global = true
 - Words added with "Add to global dictionary" are stored in the global configuration file
 - Project settings are saved automatically when words are added
 - Configuration files are automatically reloaded when they change
+
+### Custom Dictionaries
+
+Word lists kept in files of their own, such as a list a team shares or one another spell checker maintains, can be used as dictionaries. Define each in a `[[custom_dictionaries_definitions]]` block, then list its name in `dictionaries`:
+
+```toml
+dictionaries = ["en_us", "project_words"]
+
+[[custom_dictionaries_definitions]]
+name = "project_words"
+path = "./project-words.txt"
+allow_add_words = true
+```
+
+- `name`: what `dictionaries` refers to it by. Like other dictionary names, it's case-insensitive. A custom dictionary takes precedence over a built-in one of the same name, and a project's definition over a global one.
+- `path`: the word list. A relative path is resolved against the directory of the `codebook.toml` that defines it, so a definition in the global configuration points into the global configuration's directory. `~/` is your home directory.
+- `allow_add_words` (default `false`): offers an "Add to '`name`' dictionary" code action, which appends the word to the file. The file must already exist.
+
+The file holds one word per line, matched case-insensitively. Blank lines and lines starting with `#` are skipped. The language server picks up changes to the file, and a missing file is skipped until it appears.
+
+Custom dictionaries are word lists like the built-in `software_terms`, not language dictionaries. Since `dictionaries` replaces the default `["en_us"]`, list a language dictionary beside them. Their names also work in an `[[overrides]]` block's `dictionaries` and `extra_dictionaries`.
 
 ### User-Defined Regex Patterns
 

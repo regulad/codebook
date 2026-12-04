@@ -49,6 +49,11 @@ pub fn init_logging() {
     let _ = env_logger::builder().is_test(true).try_init();
 }
 
+/// Path relative to the crate directory, which is the cwd when cargo runs tests.
+pub fn example_file_path(file: &str) -> String {
+    format!("tests/examples/{file}")
+}
+
 /// Run spell_check and enforce the universal offset invariant: every reported
 /// `TextRange`, sliced out of the source text, must equal the reported word.
 /// This catches offset-arithmetic bugs (including multi-byte/emoji drift) in

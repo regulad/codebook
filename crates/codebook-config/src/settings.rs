@@ -1,8 +1,53 @@
+use crate::helpers::expand_tilde;
 use glob::Pattern;
 use log::warn;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::io;
+use std::path::{self, Path, PathBuf};
+use std::sync::Arc;
+
+/// A single `[[custom_dictionaries_definitions]]` block: a word list in a
+/// local file, used like any other dictionary once its `name` is listed in
+/// `dictionaries` (or an override's `dictionaries`/`extra_dictionaries`).
+#[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
+pub struct CustomDictionariesEntry {
+    /// The name of the custom dictionary, normalized to lowercase like other
+    /// dictionary IDs
+    #[serde(default, deserialize_with = "lowercase_string")]
+    pub name: String,
+
+    /// An absolute or relative path to the custom dictionary
+    #[serde(default)]
+    pub path: String,
+
+    /// Allow adding words to this dictionary
+    #[serde(default)]
+    pub allow_add_words: bool,
+
+    /// For internal use to track the codebook.toml that originated this entry
+    #[serde(skip)]
+    pub config_file_path: Option<Arc<Path>>,
+}
+
+impl CustomDictionariesEntry {
+    /// The word list's absolute path. A relative `path` is resolved against
+    /// the directory of the config file that defined the entry, or against
+    /// the current directory for an entry no file defined. A `~/` prefix
+    /// expands to the home directory, as it does for `globalConfigPath`.
+    pub fn resolve_full_path(&self) -> Result<PathBuf, io::Error> {
+        let path = expand_tilde(&self.path).unwrap_or_else(|| PathBuf::from(&self.path));
+        let full_path = match &self.config_file_path {
+            Some(config_file_path) => config_file_path
+                .parent()
+                .ok_or(io::Error::from(io::ErrorKind::NotFound))?
+                .join(path),
+            None => path,
+        };
+
+        path::absolute(full_path)
+    }
+}
 
 /// Compile a user-supplied ignore pattern. Multiline mode is enabled so `^`
 /// and `$` match line boundaries.
@@ -177,6 +222,13 @@ pub struct OverrideBlock {
     pub extra_exclude_tags: Option<Vec<String>>,
 }
 
+fn lowercase_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(String::deserialize(deserializer)?.to_ascii_lowercase())
+}
+
 fn lowercase_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -208,6 +260,27 @@ where
             }
             if !o.has_effect() {
                 warn!("Skipping no-op override block (no settings specified)");
+                return false;
+            }
+            true
+        })
+        .collect())
+}
+
+/// Deserialize custom dictionary definitions, dropping any without a `name`
+/// or `path` with a warning, as invalid override blocks are.
+fn valid_custom_dictionaries<'de, D>(
+    deserializer: D,
+) -> Result<Vec<CustomDictionariesEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let definitions = Vec::<CustomDictionariesEntry>::deserialize(deserializer)?;
+    Ok(definitions
+        .into_iter()
+        .filter(|d| {
+            if d.name.is_empty() || d.path.is_empty() {
+                warn!("Skipping custom dictionary definition without a name or path");
                 return false;
             }
             true
@@ -257,6 +330,14 @@ pub struct ConfigSettings {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub dictionaries: Vec<String>,
+
+    /// Word lists in local files, usable by name in `dictionaries`
+    #[serde(
+        default,
+        deserialize_with = "valid_custom_dictionaries",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub custom_dictionaries_definitions: Vec<CustomDictionariesEntry>,
 
     /// Custom allowlist of words
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -329,6 +410,7 @@ impl Default for ConfigSettings {
     fn default() -> Self {
         Self {
             dictionaries: vec![],
+            custom_dictionaries_definitions: Vec::new(),
             words: Vec::new(),
             flag_words: Vec::new(),
             include_paths: Vec::new(),
@@ -349,6 +431,16 @@ impl ConfigSettings {
     pub fn merge(&mut self, other: ConfigSettings) {
         // Add items from the other config
         self.dictionaries.extend(other.dictionaries);
+        // A custom dictionary the other config defines replaces this one's
+        // definition of the same name: project settings have the final say.
+        self.custom_dictionaries_definitions.retain(|d| {
+            !other
+                .custom_dictionaries_definitions
+                .iter()
+                .any(|o| o.name == d.name)
+        });
+        self.custom_dictionaries_definitions
+            .extend(other.custom_dictionaries_definitions);
         self.words.extend(other.words);
         self.flag_words.extend(other.flag_words);
         self.include_paths.extend(other.include_paths);
@@ -377,6 +469,10 @@ impl ConfigSettings {
         // Sort and deduplicate each Vec. Word lists dedup case-insensitively
         // to match how lookups compare them (unicase::eq).
         sort_and_dedup(&mut self.dictionaries);
+        // Definitions dedup by name; the stable sort keeps the first declared.
+        sort_and_dedup_by(&mut self.custom_dictionaries_definitions, |d1, d2| {
+            d1.name.cmp(&d2.name)
+        });
         sort_and_dedup_unicase(&mut self.words);
         sort_and_dedup_unicase(&mut self.flag_words);
         sort_and_dedup(&mut self.include_paths);
@@ -386,6 +482,23 @@ impl ConfigSettings {
         // Note: overrides are NOT sorted — order matters for resolution.
         // ignore_patterns keep their written order too: they're never added
         // programmatically, and a duplicate pattern is harmless.
+    }
+
+    /// Record `config_path` as the file every custom dictionary definition
+    /// came from, so relative paths resolve against its directory.
+    pub fn set_config_file_paths(&mut self, config_path: &Path) {
+        let config_path: Arc<Path> = Arc::from(config_path);
+        for definition in &mut self.custom_dictionaries_definitions {
+            definition.config_file_path = Some(config_path.clone());
+        }
+    }
+
+    /// The custom dictionary defined under `name`, if any. A custom
+    /// definition takes precedence over a built-in dictionary of that name.
+    pub fn custom_dictionary(&self, name: &str) -> Option<&CustomDictionariesEntry> {
+        self.custom_dictionaries_definitions
+            .iter()
+            .find(|d| d.name == name)
     }
 
     /// Apply a single override block to this settings (mutates in place).
@@ -601,6 +714,14 @@ fn sort_and_dedup(vec: &mut Vec<String>) {
     vec.dedup();
 }
 
+fn sort_and_dedup_by<T, F>(vec: &mut Vec<T>, f: F)
+where
+    F: Fn(&T, &T) -> std::cmp::Ordering,
+{
+    vec.sort_by(&f);
+    vec.dedup_by(|d1, d2| f(d1, d2) == std::cmp::Ordering::Equal);
+}
+
 /// Sort and deduplicate a word list, treating entries that differ only in case
 /// as duplicates (the first occurrence in sort order wins).
 fn sort_and_dedup_unicase(vec: &mut Vec<String>) {
@@ -627,6 +748,22 @@ mod tests {
     /// Regexes don't implement PartialEq; compare them by pattern string.
     fn pattern_strings(patterns: &[Regex]) -> Vec<&str> {
         patterns.iter().map(Regex::as_str).collect()
+    }
+
+    fn build_fake_custom_dict(name: &str) -> CustomDictionariesEntry {
+        CustomDictionariesEntry {
+            name: name.into(),
+            path: name.into(),
+            ..Default::default()
+        }
+    }
+
+    fn custom_dict_names(settings: &ConfigSettings) -> Vec<&str> {
+        settings
+            .custom_dictionaries_definitions
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect()
     }
 
     #[test]
@@ -768,8 +905,14 @@ mod tests {
 
     #[test]
     fn test_merge() {
+        let mut duplicate_custom_dict = build_fake_custom_dict("duplicate");
+
         let mut base = ConfigSettings {
             dictionaries: vec!["en_us".to_string()],
+            custom_dictionaries_definitions: vec![
+                build_fake_custom_dict("base_unique"),
+                duplicate_custom_dict.clone(),
+            ],
             words: vec!["codebook".to_string()],
             flag_words: vec!["todo".to_string()],
             include_paths: vec!["src/".to_string()],
@@ -780,8 +923,15 @@ mod tests {
             ..Default::default()
         };
 
+        // Flip allow_add_words, to tell the two definitions of the same name apart
+        duplicate_custom_dict.allow_add_words = !duplicate_custom_dict.allow_add_words;
+
         let other = ConfigSettings {
             dictionaries: vec!["en_gb".to_string(), "en_us".to_string()],
+            custom_dictionaries_definitions: vec![
+                duplicate_custom_dict.clone(),
+                build_fake_custom_dict("other_unique"),
+            ],
             words: vec!["rust".to_string()],
             flag_words: vec!["fixme".to_string()],
             include_paths: vec!["lib/".to_string(), "src/".to_string()],
@@ -796,6 +946,15 @@ mod tests {
 
         // After merging and deduplicating, we should have combined items
         assert_eq!(base.dictionaries, vec!["en_gb", "en_us"]);
+        assert_eq!(
+            custom_dict_names(&base),
+            vec!["base_unique", "duplicate", "other_unique"]
+        );
+        // The other (project) config's definition of a shared name wins
+        assert_eq!(
+            base.custom_dictionary("duplicate"),
+            Some(&duplicate_custom_dict)
+        );
         assert_eq!(base.words, vec!["codebook", "rust"]);
         assert_eq!(base.flag_words, vec!["fixme", "todo"]);
         assert_eq!(base.include_paths, vec!["lib/", "src/"]);
@@ -859,6 +1018,11 @@ mod tests {
                 "en_us".to_string(),
                 "en_gb".to_string(),
             ],
+            custom_dictionaries_definitions: vec![
+                build_fake_custom_dict("custom_1"),
+                build_fake_custom_dict("custom_2"),
+                build_fake_custom_dict("custom_1"),
+            ],
             words: vec![
                 "rust".to_string(),
                 "codebook".to_string(),
@@ -880,6 +1044,7 @@ mod tests {
         config.sort_and_dedup();
 
         assert_eq!(config.dictionaries, vec!["en_gb", "en_us"]);
+        assert_eq!(custom_dict_names(&config), vec!["custom_1", "custom_2"]);
         assert_eq!(config.words, vec!["codebook", "rust"]);
         assert_eq!(config.flag_words, vec!["fixme", "todo"]);
         assert_eq!(config.ignore_paths, vec!["**/*.md", "target/"]);
@@ -1075,6 +1240,120 @@ mod tests {
         assert_eq!(config.ignore_paths, Vec::<String>::new());
         assert!(config.ignore_patterns.is_empty());
         assert!(config.use_global);
+    }
+
+    // --- Custom dictionary tests ---
+
+    #[test]
+    fn test_custom_dictionaries_deserialization() {
+        let toml_str = r#"
+        dictionaries = ["en_us", "Project"]
+
+        [[custom_dictionaries_definitions]]
+        name = "Project"
+        path = "./project-words.txt"
+        allow_add_words = true
+
+        [[custom_dictionaries_definitions]]
+        name = "no_path"
+
+        [[custom_dictionaries_definitions]]
+        path = "no-name.txt"
+        "#;
+
+        let config: ConfigSettings = toml::from_str(toml_str).unwrap();
+        // Names are lowercased like dictionary ids; blocks without a name or
+        // path are dropped
+        assert_eq!(
+            config.custom_dictionaries_definitions,
+            vec![CustomDictionariesEntry {
+                name: "project".to_string(),
+                path: "./project-words.txt".to_string(),
+                allow_add_words: true,
+                config_file_path: None,
+            }]
+        );
+        assert!(config.custom_dictionary("project").is_some());
+        assert_eq!(config.dictionary_ids(), vec!["en_us", "project"]);
+    }
+
+    #[test]
+    fn test_custom_dictionaries_serialization_roundtrip() {
+        let config = ConfigSettings {
+            dictionaries: vec!["en_us".to_string(), "project".to_string()],
+            custom_dictionaries_definitions: vec![CustomDictionariesEntry {
+                name: "project".to_string(),
+                path: "words.txt".to_string(),
+                allow_add_words: true,
+                config_file_path: Some(Arc::from(Path::new("/somewhere/codebook.toml"))),
+            }],
+            words: vec!["codebook".to_string()],
+            ..Default::default()
+        };
+
+        let serialized = toml::to_string_pretty(&config).unwrap();
+        assert!(serialized.contains("[[custom_dictionaries_definitions]]"));
+        // The originating file is internal and never written out
+        assert!(!serialized.contains("somewhere"));
+
+        let deserialized: ConfigSettings = toml::from_str(&serialized).unwrap();
+        assert_eq!(deserialized.words, vec!["codebook"]);
+        assert_eq!(
+            deserialized.custom_dictionaries_definitions[0],
+            CustomDictionariesEntry {
+                config_file_path: None,
+                ..config.custom_dictionaries_definitions[0].clone()
+            }
+        );
+    }
+
+    #[test]
+    fn test_custom_dictionary_path_resolution() {
+        let config_dir = std::env::temp_dir().join("codebook-project");
+        let mut settings: ConfigSettings = toml::from_str(
+            r#"
+            [[custom_dictionaries_definitions]]
+            name = "relative"
+            path = "./words/relative.txt"
+            "#,
+        )
+        .unwrap();
+
+        // Without a file to resolve against, the current directory is used
+        assert_eq!(
+            settings.custom_dictionaries_definitions[0]
+                .resolve_full_path()
+                .unwrap(),
+            path::absolute("./words/relative.txt").unwrap()
+        );
+
+        // Relative paths resolve against the directory of the defining file
+        settings.set_config_file_paths(&config_dir.join("codebook.toml"));
+        assert_eq!(
+            settings.custom_dictionaries_definitions[0]
+                .resolve_full_path()
+                .unwrap(),
+            path::absolute(config_dir.join("words").join("relative.txt")).unwrap()
+        );
+
+        // Absolute paths are used as-is
+        let absolute = std::env::temp_dir().join("absolute.txt");
+        settings.custom_dictionaries_definitions[0].path = absolute.to_string_lossy().into();
+        assert_eq!(
+            settings.custom_dictionaries_definitions[0]
+                .resolve_full_path()
+                .unwrap(),
+            absolute
+        );
+
+        // `~/` is the home directory
+        settings.custom_dictionaries_definitions[0].path = "~/words.txt".to_string();
+        assert_eq!(
+            settings.custom_dictionaries_definitions[0]
+                .resolve_full_path()
+                .unwrap(),
+            dirs::home_dir().unwrap().join("words.txt")
+        );
     }
 
     // --- Override tests ---

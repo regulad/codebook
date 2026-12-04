@@ -3,8 +3,9 @@ use unicase::UniCase;
 
 use std::{
     collections::HashSet,
+    io,
     num::NonZeroUsize,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 
@@ -178,15 +179,21 @@ impl TextDictionary {
             .collect();
         Self { words }
     }
-    pub fn new_from_path(path: &PathBuf) -> Self {
-        let word_list = std::fs::read_to_string(path)
-            .unwrap_or_else(|_| panic!("Failed to read dictionary file: {}", path.display()));
-        Self::new(&word_list)
-    }
 
     /// Get a reference to the internal HashSet for batch operations
     pub fn word_set(&self) -> &HashSet<UniCase<String>> {
         &self.words
+    }
+}
+
+/// Read a word list file: one word per line, `#` comment lines and blank
+/// lines skipped. Fails if the file can't be read or isn't UTF-8.
+impl TryFrom<&Path> for TextDictionary {
+    type Error = io::Error;
+
+    fn try_from(value: &Path) -> Result<Self, Self::Error> {
+        let word_list = std::fs::read_to_string(value)?;
+        Ok(Self::new(&word_list))
     }
 }
 
@@ -236,6 +243,21 @@ mod dictionary_tests {
             dict.word_set()
                 .contains(&UniCase::new("Straße".to_string()))
         );
+    }
+
+    #[test]
+    fn test_text_dictionary_from_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("words.txt");
+        std::fs::write(&path, "LTeX\r\nNeovim\r\n").unwrap();
+
+        // CRLF line endings are handled, and lookups ignore case
+        let dict = TextDictionary::try_from(path.as_path()).unwrap();
+        assert!(dict.check("ltex"));
+        assert!(dict.check("NEOVIM"));
+
+        // A missing file is an error, not a panic
+        assert!(TextDictionary::try_from(dir.path().join("missing.txt").as_path()).is_err());
     }
 
     #[test]
